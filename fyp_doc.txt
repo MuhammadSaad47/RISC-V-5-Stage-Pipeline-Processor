@@ -1,0 +1,565 @@
+The Nano-Transformer Engine: A RISC-V
+Hardware Accelerator for Edge-Native
+Self-Attention
+Executive Summary
+The convergence of disparate trends in the semiconductor industry—specifically the rise of
+open instruction set architectures (RISC-V), the dominance of Transformer models in artificial
+intelligence, and the push for extreme edge computing—has created a unique engineering
+opportunity. While "Neural Engines" designed for Convolutional Neural Networks (CNNs) have
+become ubiquitous, they are increasingly ill-suited for the memory-bound,
+sequence-dependent operations characteristic of the Transformer architecture, such as BERT
+and GPT-style models.1 This report outlines the architectural specification, theoretical
+underpinning, and implementation roadmap for the "Nano-Transformer Engine," a specialized
+hardware accelerator designed to execute the Self-Attention mechanism on
+resource-constrained Field Programmable Gate Arrays (FPGAs).
+
+The proposed system leverages a hardware-software co-design approach to achieve
+"TinyLLM" capabilities—specifically Keyword Spotting (KWS)—on a Xilinx A Nexys A7 FPGA
+(Arty A7 platform). Central to this design is the integration of a Custom Function Unit (CFU)
+within a VexRiscv processor pipeline.3 This accelerator introduces two critical innovations: a
+SIMD-based Matrix Multiply unit optimized for INT8/INT4 quantization 5 and, crucially, a
+hardware-native Softmax engine utilizing Integer-only BERT (I-BERT) polynomial
+approximations.7 By offloading the quadratic complexity of attention scoring and the
+non-linear transcendental functions of Softmax to dedicated logic, the Nano-Transformer
+Engine targets a 50x throughput improvement over software-only baselines, enabling
+real-time, privacy-preserving natural language understanding at the extreme edge.
+
+
+1. The Paradigm Shift: From Convolution to Attention
+on the Edge
+1.1 The Market Context for 2025-2026
+The landscape of embedded machine learning is undergoing a fundamental transformation.
+For the past decade, the industry standard for "TinyML" has been the efficient execution of
+Convolutional Neural Networks (CNNs) for vision and vibration analysis. However, the
+resounding success of Large Language Models (LLMs) has shifted the focus toward the
+Transformer architecture. By 2025, the market is no longer satisfied with simple classification;
+there is a tangible demand for "Edge GenAI" and sophisticated audio intelligence capable of
+understanding context, intent, and sequence.1
+
+Major semiconductor players, including NVIDIA, AMD, and Tenstorrent, are aggressively hiring
+engineers capable of designing Domain-Specific Architectures (DSAs) for this new workload.
+The challenge lies in the fact that Transformers are computationally hostile to traditional
+embedded processors. They require massive memory bandwidth for parameter fetching and
+perform heavy matrix arithmetic followed by complex non-linear activations (Softmax, GELU)
+that traditionally demand floating-point units (FPU).10 Microcontrollers, which prioritize integer
+arithmetic and low power, struggle to execute these models in real-time.
+
+1.2 The "Nano-Transformer" Concept
+The Nano-Transformer project proposes a radical departure from generic accelerators.
+Instead of building a "Neural Engine" that accelerates all matrix math indiscriminately, this
+project focuses on the Self-Attention mechanism—the heart of the Transformer. The goal is to
+build a "Keyword Spotting" (KWS) system that operates not by recognizing static spectral
+images (as a CNN does) but by understanding the temporal sequence of phonemes using an
+Attention-based model, specifically the Keyword Transformer (KWT).12
+
+The "Hook" of this project is the implementation of a RISC-V Custom Instruction Set
+Extension (ISE). We define a new instruction, v.attention, which encapsulates the complexity
+of the attention head. This instruction does not merely crunch numbers; it orchestrates the
+movement of data between the main CPU and a specialized "Attention Scratchpad," performs
+INT4/INT8 quantized matrix multiplications, and executes a polynomial approximation of the
+Softmax function entirely in hardware. This design demonstrates mastery of the full computer
+engineering stack: from high-level PyTorch model design and quantization-aware training
+down to Verilog RTL synthesis and compiler toolchain modification.
+
+
+
+
+2. Theoretical Framework: The Math of Tiny
+Transformers
+2.1 The Computational Cost of Self-Attention
+To design an effective accelerator, one must first dissect the algorithm it is meant to run. The
+core of the Transformer is the Scaled Dot-Product Attention, defined as:
+
+
+
+
+Where     (Query),      (Key), and     (Value) are matrices derived from the input sequence
+   via linear projections. In a typical "Tiny" Transformer scenario (e.g., KWT for audio):
+
+ ●​ Sequence Length (       ): 48 to 128 tokens (time patches).
+
+ ●​ Embedding Dimension (             ): 64 to 128.
+
+ ●​ Head Dimension (       ): 32 or 64.
+
+The computational bottleneck is threefold:
+
+ 1.​ Quadratic Complexity: The matrix multiplication              results in an         attention
+
+    map. For a sequence length   , the complexity is                . While    is small in
+    KWS, the sheer number of operations per inference is significant for a CPU running at
+    100 MHz.13
+
+ 2.​ Memory Access: Computing            requires loading weights and activation values
+     repeatedly. In a standard Von Neumann architecture, this saturates the bus.
+ 3.​ The Softmax Barrier: This is the most critical bottleneck for integer-only hardware. The
+
+    Softmax function                      requires exponentiation and division. Standard
+
+    integers cannot represent the dynamic range of exponentials easily, and calculating
+    on a Cortex-M or RISC-V core without an FPU involves hundreds of cycles of Taylor series
+    approximation in software.14
+
+2.2 Integer-Only Quantization Strategies
+To run on the Nexys A7 FPGA, floating-point arithmetic is prohibitive. We must rely on
+quantization, mapping 32-bit floats to 8-bit or 4-bit integers.
+
+2.2.1 INT8 vs. INT4
+Recent research indicates that while INT8 is the standard for stable inference, INT4 (4-bit
+integers) offers a theoretical 2x doubling of throughput and memory density.5
+ ●​ INT8: Proven stability. Supported by TFLite Micro.
+ ●​ INT4: Emerging standard. Requires packing two weights per byte. Bit-serial or bit-parallel
+    implementation in hardware allows for massive parallelism.
+ ●​ Strategy: The Nano-Transformer architecture will support INT8 as the baseline for
+    activation storage to preserve accuracy but will implement INT4 support for weight
+    storage in the matrix multiplication unit, effectively compressing the model size by 50%.6
+
+2.2.2 I-BERT: The Solution to Softmax
+
+Standard quantization fails at the Softmax layer because the output of        explodes in value,
+and the division requires high precision. The I-BERT (Integer-only BERT) methodology 7
+provides the theoretical foundation for our hardware Softmax. I-BERT approximates the
+non-linear operations using integer-only polynomials. For Softmax, the key insight is to
+decompose the exponential:
+
+
+
+
+where                . The fractional part         is approximated using a second-order
+
+polynomial                           .16 This allows the hardware to calculate "exponentials"
+using only:
+
+ 1.​ Bit Shifting: To handle the      part.
+
+ 2.​ Integer Multiplication: To compute the polynomial          .
+ 3.​ Addition: To accumulate the sum. Crucially, this eliminates the need for floating-point
+     hardware entirely, enabling the "Nano-Transformer" to be synthesized on even the
+     smallest FPGAs.8
+
+
+
+3. System Architecture: The RISC-V SoC
+3.1 The LiteX Ecosystem
+The project utilizes LiteX as the System-on-Chip (SoC) generator.3 LiteX provides a
+Python-based framework to assemble the CPU, memory controllers, and peripherals into a
+coherent design.
+ ●​ Bus Fabric: Wishbone (standard for open-source cores).
+ ●​ Memory Controller: LiteDRAM (managing the 128MB DDR2 phy on the Nexys A7
+    FPGA).
+ ●​ Peripheral Interface: LiteX allows easy integration of Verilog modules as
+    Memory-Mapped I/O (MMIO).
+
+3.2 Processor Core Selection: VexRiscv vs. CV32E40P
+Two primary RISC-V cores were evaluated for this project:
+ 1.​ CV32E40P (formerly RI5CY): A 4-stage core optimized for DSP operations with custom
+     extensions (Xpulp).19 It is powerful but complex to integrate into the CFU Playground flow.
+ 2.​ VexRiscv: A 5-stage core written in SpinalHDL. It is the default core for CFU Playground
+     and is highly configurable. It supports a "Plugin" architecture that makes adding custom
+     instructions seamless.3
+Selection: We select VexRiscv. Its tight integration with CFU Playground 21 dramatically
+reduces the friction of toolchain setup, allowing the project to focus on the accelerator logic
+rather than the cpu integration glue logic. The VexRiscv core will be configured with the
+GenCC plugin to enable the custom instruction interface.
+
+3.3 The Custom Function Unit (CFU) Interface
+The CFU is a hardware block that sits parallel to the CPU's ALU (Arithmetic Logic Unit).
+ ●​ Opcode Space: RISC-V reserves custom opcodes. We will use custom0 (opcode
+    0001011).
+ ●​ Interface Signals:
+     ○​ input [31:0] rs1, rs2: Two source operands from the CPU register file.
+     ○​ input [6:0] funct7: A function ID selector (allowing up to 128 custom instructions on
+        one opcode).
+     ○​ output [31:0] rd: Result written back to the CPU register file.
+     ○​ input cmd_valid, output resp_ready: Handshake signals allowing the CFU to stall the
+        CPU if the operation (like a full attention sweep) takes multiple cycles.22
+
+
+
+4. Hardware Accelerator Design: The
+Nano-Transformer Engine
+This section details the microarchitecture of the v.attention accelerator. The design is modular,
+consisting of a Matrix Multiply Unit (MMU) and a Softmax Unit (SMU), sharing a local
+Scratchpad Memory.
+
+4.1 Memory Hierarchy: The "Attention Scratchpad"
+Standard CPU cache is insufficient for the deterministic data access patterns of attention. We
+implement a 4KB Dual-Port Block RAM (BRAM) within the CFU.
+
+ ●​ Purpose: Stores the     ,   , and    vectors for the current head.
+ ●​ Banking: The memory is banked to allow simultaneous read access of 4 bytes (one
+    32-bit word containing 4 INT8 values) per clock cycle.
+ ●​ Custom Instruction v.load:
+    ○​ CFU_LOAD_Q: DMAs a row of Query data from main DDR memory to the Scratchpad.
+    ○​ CFU_LOAD_K: DMAs a row of Key data.
+
+4.2 The SIMD Matrix Multiply Unit (MMU)
+To achieve the "50x speedup" hook, we cannot process one multiplication at a time. The MMU
+implements a Single Instruction Multiple Data (SIMD) architecture.21
+ ●​ Data Packing: The system treats a 32-bit register as a vector of four 8-bit signed
+    integers (int8x4).
+ ●​ The v.mac4 Instruction:
+
+      ○​ Inputs: Two 32-bit registers (       ).
+      ○​ Logic:​
+         Verilog​
+         wire signed [7:0] a0 = rs1[7:0];​
+         wire signed [7:0] a1 = rs1[15:8];​
+         //... extract all 4 bytes​
+         wire signed [31:0] dot_prod = (a0 * b0) + (a1 * b1) + (a2 * b2) + (a3 * b3);​
+
+
+    ○​ Accumulation: The result is added to an internal 48-bit accumulator register.
+ ●​ Throughput: This unit performs 4 MACs (Multiply-Accumulates) per cycle. Compared to
+    a standard RV32IM implementation which requires ~5 cycles per MAC (Load, Load, Mul,
+    Add, Store), this represents a 20x raw arithmetic throughput improvement.21
+
+4.3 The I-Softmax Engine (The "Secret Sauce")
+This unit differentiates the Nano-Transformer from generic DSPs. It implements the I-BERT
+algorithm in hardware state machines.
+
+4.3.1 Algorithm and Coefficients
+We use the polynomial approximation derived in 16:
+
+
+
+
+For the standard I-BERT implementation, the coefficients are scaled to fit in integers.
+
+ ●​                    (scaled to integer)
+
+ ●​                  (scaled to integer)
+
+ ●​          (scaled to integer)​
+
+      (Note: Exact coefficients depend on the specific bit-width and scaling factor   chosen
+      during quantization, usually optimized via least-squares regression during the design
+      phase).
+
+4.3.2 Hardware State Machine
+The Softmax Unit is an autonomous agent triggered by the v.softmax instruction.
+ 1.​ IDLE State: Waits for cmd_valid with funct7 = SOFTMAX_RUN.
+ 2.​ FIND_MAX State: Iterates through the input vector stored in Scratchpad. Uses a
+     comparator tree to find the maximum value           . This takes   cycles (where       is
+     sequence length).
+ 3.​ SUB_AND_EXP State:
+
+     ○​ Reads      .
+
+     ○​ Computes                     .
+     ○​ Polynomial Core:
+        ■​ term1 = (tilde_x + coeff_b)
+        ■​ term2 = (term1 * term1) >>> shift (Square)
+        ■​ term3 = (term2 * coeff_a) >>> shift (Scale)
+        ■​ exp_val = term3 + coeff_c
+     ○​ Writes exp_val back to a temporary buffer.
+     ○​ Accumulates sum_exp += exp_val.
+
+ 4.​ INVERT State: Computes the inverse of the sum         . To save area, we use a small
+     Look-Up Table (LUT) for the initial guess and one iteration of Newton-Raphson
+     refinement, rather than a full hardware divider.
+ 5.​ SCALE State: Multiples each exp_val by the inverse sum to get the final probability.
+
+This entire process is completely hidden from the CPU. The CPU issues one instruction and
+waits for the interrupt/flag indicating completion.
+
+
+
+
+5. Software Stack and Model Development
+5.1 The "TinyLLM" Model: Keyword Transformer (KWT)
+We utilize the KWT-1 architecture 12, which is essentially a BERT encoder slice optimized for
+audio.
+ ●​ Input: 1-second audio clip from Google Speech Commands (e.g., "Yes", "No", "Up",
+    "Down").12
+ ●​ Frontend: MFCC (Mel-Frequency Cepstral Coefficients).
+ ●​ Structure:
+
+     ○​ Linear Projection (Input  64 dim).
+     ○​ 2x Transformer Encoder Layers (MHSA + MLP).
+
+    ○​ Classification Head (Linear  12 classes).
+ ●​ Parameter Count: Approx. 60,000 parameters. This fits comfortably within the on-chip
+    SRAM of modern MCUs, or the Block RAM of the Arty A7 if weights are kept in flash and
+    cached.
+5.2 Quantization-Aware Training (QAT) Strategy
+Training is performed in PyTorch. To ensure the hardware I-BERT approximation doesn't
+destroy accuracy, we must train the model knowing it will be quantized.
+ 1.​ Custom Modules: We replace torch.nn.Softmax with a custom PolynomialSoftmax
+     module in Python during training. This module simulates the exact integer polynomial and
+     bit-shifts of the Verilog hardware.
+ 2.​ QAT: We use torch.quantization.prepare_qat to insert "Fake Quantization" nodes. These
+     nodes round weights to INT8 during the forward pass, allowing the backpropagation to
+     adjust the weights to compensate for the quantization error.8
+ 3.​ Export: The trained model is exported to ONNX, and then to TensorFlow Lite (TFLite)
+     using the "Full Integer Quantization" flag.24
+
+5.3 TFLite Micro Integration
+The runtime on the RISC-V core is TensorFlow Lite for Microcontrollers (TFLM).25
+ ●​ Kernel Overrides: TFLM is modular. We will provide a custom implementation of the
+    FullyConnected and Softmax kernels.
+ ●​ The "Glue" Code:​
+    In kernels/softmax_cfu.cc:​
+    C++​
+    void SoftmaxQuantized(const int32_t* input, int size, int32_t* output) {​
+       // 1. Load data to CFU memory​
+       for(int i=0; i<size; i+=4) {​
+           CFU_LOAD_PACKED(input[i]);​
+       }​
+       // 2. Trigger Hardware Engine​
+       CFU_SOFTMAX_RUN(size);​
+       // 3. Read results back​
+       for(int i=0; i<size; i+=4) {​
+           output[i] = CFU_READ_PACKED();​
+       }​
+    }​
+    ​
+    This C++ code replaces the generic implementation, channeling the data flow through
+    our accelerator.27
+6. Peripheral Integration: The Ears of the System
+To make the project "Out of the Box" and standalone, it cannot rely on pre-canned datasets in
+memory. It must listen.
+
+6.1 Audio Input Interface
+
+Unlike the Arty A7, the Nexys A7 does not include an onboard PDM (Pulse Density
+Modulation) microphone. Instead, it provides a 3.5mm line-in/MIC jack driven by an onboard
+Realtek ALC4621 audio codec (AC97/I2S compatible). For this project, two viable audio input
+paths exist:
+
+Option A — External PMOD PDM Microphone
+
+Connect a Digilent MIC3 PMOD module to PMOD port JA. This preserves the 1-bit PDM
+pipeline architecture originally designed for the Arty A7, requiring only updated XDC pin
+assignments. The rest of the signal processing chain (CIC filter, FIFO, interrupt) remains
+architecturally identical.
+
+   ●​ Clock Generation: The FPGA generates a ~2–3 MHz PDM clock output on a PMOD JA
+      pin to drive the MIC3 module.
+   ●​ CIC Filter: The 1-bit PDM stream at 3 MHz is too fast and noisy for direct CPU
+      consumption. We implement a Cascaded Integrator-Comb (CIC) Filter in
+      SystemVerilog:
+          ○​ Decimation: Downsamples the signal by a factor of 64.
+          ○​ Output: Produces a 16-bit PCM (Pulse Code Modulation) sample at ~46.8 kHz.
+   ●​ Buffering: A hardware FIFO (First-In-First-Out) stores the PCM samples. When the
+      FIFO is half-full, it triggers an interrupt to the VexRiscv CPU to copy the data into the
+      main audio ring buffer.
+
+Option B — Onboard AC97/I2S Audio Codec (Alternative):
+
+Use the onboard Realtek ALC4621 codec via the 3.5mm MIC jack. This bypasses the need for
+a CIC decimation filter entirely, as the codec delivers digitized PCM audio directly over a serial
+I2S interface. However, it requires an additional I2S controller peripheral to be integrated
+into the LiteX SoC, adding toolchain complexity.
+7. Verification and Benchmarking Plan
+7.1 Simulation with Renode
+Before touching hardware, we use Renode, an instruction set simulator included in CFU
+Playground.29 Renode allows us to compile the C++ software and run it against a simulated
+version of our CFU Verilog. This allows for rapid debugging of the interaction logic without the
+slow synthesis times of Vivado.
+
+7.2 FPGA Verification
+ 1.​ Unit Testing: We write a separate C program cfu_test.c that feeds known inputs (e.g.,
+     identity matrices, ramp functions) into the CFU and asserts that the outputs match the
+     bit-exact expectations derived from the Python I-BERT simulator.
+ 2.​ Timing Analysis: After synthesis in Vivado, we check the Timing Report. The critical
+     path will likely be the carry-chain in the Softmax accumulator. If timing fails (negative
+     slack), we add pipeline registers (flip-flops) between the multiplier and the adder in the
+     Verilog code.
+
+7.3 Success Metrics
+The project will be evaluated against three key metrics:
+ 1.​ Latency: Time per inference. Target: < 50ms (Real-time).
+ 2.​ Speedup: Ratio of (Software Cycles / Hardware Cycles). Target: > 10x for the Attention
+     block.
+ 3.​ Area Efficiency: The design must fit within the Nexys A7(approx. 52-100k logic cells).
+
+
+
+8. Implementation Roadmap (Full Path Plan)
+This FYP is structured as a 16-week execution plan.
+
+Phase 1: Foundation & Software (Weeks 1-4)
+ ●​ Week 1: Setup Linux environment, install Vivado, LiteX, and CFU Playground.
+ ●​ Week 2: Clone google-speech-commands dataset. Train the baseline KWT model in
+    PyTorch (Float32).
+ ●​ Week 3: Implement QAT and I-BERT Softmax in Python. Retrain model to INT8. Export to
+    TFLite.
+ ●​ Week 4: Run the TFLite model on the FPGA CPU (Pure Software) using the standard CFU
+    Playground "proj/example". Establish baseline latency.
+
+Phase 2: Hardware Design (Weeks 5-10)
+ ●​ Week 5: Design the v.mac4 instruction in Verilog. Integrate into cfu.v.
+ ●​ Week 6: Verify v.mac4 with unit tests. Update TFLite fully_connected kernel to use it.
+    Measure speedup.
+ ●​ Week 7: Design the v.softmax state machine (Load/Max/Sub stages).
+ ●​ Week 8: Implement the Polynomial approximation logic (DSP multipliers).
+ ●​ Week 9: Implement the normalization (Division/Scaling) logic.
+ ●​ Week 10: Full system integration. Verify KWT model accuracy with hardware acceleration
+    enabled.
+
+Phase 3: Real-World Integration (Weeks 11-14)
+ ●​ Week 11: Implement the PDM CIC filter in Verilog. Integrate as a LiteX peripheral.
+ ●​ Week 12: Write the C driver to read audio from the PDM buffer.
+ ●​ Week 13: Implement the MFCC feature extraction in C. Connect Audio -> MFCC -> TFLite
+    -> LED.
+ ●​ Week 14: Optimization. Pipelining critical paths if clock speed is low. Tuning the
+    polynomial coefficients if accuracy is low.
+
+Phase 4: Documentation & Demo (Weeks 15-16)
+ ●​ Week 15: Final benchmarking. Create plots of Speedup vs. Sequence Length.
+ ●​ Week 16: Final Report writing and Video Demo creation.
+
+
+
+9. Conclusion
+The "Nano-Transformer Engine" is more than a student project; it is a microcosm of the
+current leading edge of computer engineering. It addresses the fundamental conflict between
+the exploding complexity of AI models and the static power envelopes of edge devices. By
+successfully implementing a custom RISC-V instruction set that targets the specific
+mathematical bottlenecks of the Self-Attention mechanism—specifically through the novel
+application of integer-only polynomial approximations—this project demonstrates the viability
+of "Tiny Transformers."
+
+The resulting system—a voice-controlled FPGA that processes language locally without cloud
+latency—serves as a compelling proof-of-concept for the future of ambient computing. It
+leverages the most relevant skills in the 2026 job market: RISC-V architecture, Verilog RTL
+design, compiler optimization, and AI quantization strategies. This is a robust, "extraordinary"
+capstone that not only meets the academic requirements of an FYP but serves as a powerful
+portfolio piece for entry into the semiconductor industry.
+10. Design Appendix
+10.1 I-BERT Polynomial Coefficients
+For a typical implementation targeting INT8 with a scaling factor optimized for the Softmax
+
+range, the coefficients for                                  (where   is the input shifted to the
+
+range                 ) are:
+
+    ●​
+
+    ●​
+
+    ●​                In fixed-point representation (e.g., Q3.29 format), these are represented as
+         large integers in the Verilog code to maintain precision before the final shift.16
+
+10.2 Arty A7 Constraints
+    ●​ FPGA: XC7A100T-1CSG324C (Nexys A7-100T variant; alternatively XC7A50T-1CSG324C
+       for the 50T variant)
+    ●​ Clock: 100 MHz (System), configurable PDM clock (~2–3 MHz) via PMOD JA pin
+    ●​ Memory: 128 MB DDR2 (managed by LiteDRAM with DDR2 PHY configuration — note: not
+       DDR3L)
+    ●​ IO: PMOD JA (for external Digilent MIC3 PDM microphone) or onboard AC97 Audio
+       Codec (3.5mm MIC jack via Realtek ALC46230
+
+10.3 Sample Code Snippet: Custom Instruction Definition
+     C
+// Usage in C Code​
+#define opcode_R(opcode, func3, func7, rs1, rs2) \​
+   ({ int __res; \​
+     __asm__ volatile ( \​
+     ".insn r " #opcode ", " #func3 ", " #func7 ", %0, %1, %2" \​
+     : "=r"(__res) : "r"(rs1), "r"(rs2)); \​
+     __res; })​
+​
+// Call the MAC4 instruction​
+// Custom0 (0x0B), Func3 (0), Func7 (1 for MAC)​
+int32_t result = opcode_R(0x0B, 0, 1, val_a, val_b);​
+
+
+This low-level interface allows the software developer to bypass the compiler and speak
+directly to the Nano-Transformer hardware.
+Works cited
+
+ 1.​ Optimizing Neural Networks for Embedded Edge-Processing Platforms. - UniCA
+      IRIS, accessed January 24, 2026,
+      https://iris.unica.it/retrieve/dc520f90-d57c-4b9c-bd04-32c68b7fb5ba/tesi_di_dot
+      torato_PaolaBusia.pdf
+ 2.​ Hardware-Software Co-Design for Energy-Efficient Neural Network Inference at
+      the Extreme Edge - Research Collection, accessed January 24, 2026,
+      https://www.research-collection.ethz.ch/server/api/core/bitstreams/857341db-7df
+      5-4056-8e4b-3af428866cf1/content
+ 3.​ LiteX VexRiscv - Technical Documentation, accessed January 24, 2026,
+      https://docs.nordicsemi.com/bundle/ncs-1.9.2/page/zephyr/boards/riscv/litex_vexri
+      scv/doc/index.html
+ 4.​ The Step-by-Step Guide to Building an ML Accelerator - The CFU Playground,
+      accessed January 24, 2026,
+      https://cfu-playground.readthedocs.io/en/latest/step-by-step.html
+ 5.​ Understanding INT4 Quantization for Language Models: Latency Speedup,
+      Composability, and Failure Cases - arXiv, accessed January 24, 2026,
+      https://arxiv.org/pdf/2301.12017
+ 6.​ Quantization Deep Dive: From FP32 to INT4 - The Complete Guide - Abhik Sarkar,
+      accessed January 24, 2026, https://www.abhik.ai/articles/quantization-deep-dive
+ 7.​ I-BERT: Integer-only BERT Quantization - Stat.berkeley.edu, accessed January 24,
+      2026, https://www.stat.berkeley.edu/~mmahoney/pubs/kim21d.pdf
+ 8.​ Language Model Inference on FPGA with Integer-only Operations - UWSpace -
+      University of Waterloo, accessed January 24, 2026,
+      https://uwspace.uwaterloo.ca/bitstreams/3a3b6d67-d8fa-4610-aca8-434aa68b1
+      b2b/download
+ 9.​ Arm Ethos-U85 NPU: Unlocking Generative AI at the Edge with Small Language
+      Models, accessed January 24, 2026,
+      https://newsroom.arm.com/blog/small-language-model-generative-ai-edge
+ 10.​Trio-ViT: Post-Training Quantization and Acceleration for Softmax-Free Efficient
+      Vision Transformer - arXiv, accessed January 24, 2026,
+      https://arxiv.org/html/2405.03882v1
+ 11.​ SensiMix: Sensitivity-Aware 8-bit index & 1-bit value mixed precision quantization
+      for BERT compression - PMC - NIH, accessed January 24, 2026,
+      https://pmc.ncbi.nlm.nih.gov/articles/PMC9015158/
+ 12.​swagshaw/TorchKWS: Collection of PyTorch implementations of Spoken Keyword
+      Spotting presented in research papers. - GitHub, accessed January 24, 2026,
+      https://github.com/swagshaw/TorchKWS
+ 13.​A Cost-Efficient FPGA-Based CNN-Transformer using Neural ODE - arXiv,
+      accessed January 24, 2026, https://arxiv.org/html/2401.02721v3
+ 14.​Hardware-efficient Softmax Approximation for Self-Attention Networks - IEEE
+      Xplore, accessed January 24, 2026,
+      https://ieeexplore.ieee.org/document/10181465/
+ 15.​FPGA Implementation of Efficient Softmax Architecture for Deep Neural
+    Networks, accessed January 24, 2026,
+    https://www.researchgate.net/publication/377944862_FPGA_Implementation_of_
+    Efficient_Softmax_Architecture_for_Deep_Neural_Networks
+16.​HyQ: Hardware-Friendly Post-Training Quantization for CNN-Transformer Hybrid
+    Networks - IJCAI, accessed January 24, 2026,
+    https://www.ijcai.org/proceedings/2024/0474.pdf
+17.​Integer-only BERT Quantization - arXiv, accessed January 24, 2026,
+    https://arxiv.org/pdf/2101.01321
+18.​enjoy-digital/litex: Build your hardware, easily! - GitHub, accessed January 24,
+    2026, https://github.com/enjoy-digital/litex
+19.​From Swift to Mighty: A Cost-Benefit Analysis of Ibex and CV32E40P Regarding
+    Application Performance, Power and Area - carrv, accessed January 24, 2026,
+    https://carrv.github.io/2021/papers/CARRV2021_paper_8_Gallmann.pdf
+20.​CV32E40P is an in-order 4-stage RISC-V RV32IMFCXpulp CPU based on RI5CY
+    from PULP-Platform - GitHub, accessed January 24, 2026,
+    https://github.com/openhwgroup/cv32e40p
+21.​CFU Playground: Full-Stack Open-Source Framework for Tiny Machine Learning
+    (tinyML) Acceleration on FPGAs - ResearchGate, accessed January 24, 2026,
+    https://www.researchgate.net/publication/357647725_CFU_Playground_Full-Stack
+    _Open-Source_Framework_for_Tiny_Machine_Learning_tinyML_Acceleration_on_
+    FPGAs
+22.​CFU Playground: Build your own ML Processor using Open Source -
+    woset-workshop, accessed January 24, 2026,
+    https://woset-workshop.github.io/PDFs/2021/a01.pdf
+23.​HolgerBovbjerg/data2vec-KWS: This repository contains code for applying
+    Data2Vec to pretrain Keyword Transformer model as described in "Improving
+    Label-Deficient Keyword Spotting Through Self-Supervised Pretraining". - GitHub,
+    accessed January 24, 2026, https://github.com/HolgerBovbjerg/data2vec-KWS
+24.​Get fully qunatized TfLite model, also with in- and output on int8 - Stack
+    Overflow, accessed January 24, 2026,
+    https://stackoverflow.com/questions/63806975/get-fully-qunatized-tflite-model-a
+    lso-with-in-and-output-on-int8
+25.​Quantization of Deep Neural Networks for Medical Image Analysis: A Systematic
+    Review and Meta-Analysis - MDPI, accessed January 24, 2026,
+    https://www.mdpi.com/2227-7080/14/1/76
+26.​Machine Learning for Microcontroller-Class Hardware: A Review - PMC - PubMed
+    Central, accessed January 24, 2026,
+    https://pmc.ncbi.nlm.nih.gov/articles/PMC9683383/
+27.​“CFU Playground: Customize Your ML Processor for Your Specific TinyML Model”,
+    accessed January 24, 2026,
+    https://people.cs.nycu.edu.tw/~ttyeh/course/2024_Fall/IOC5009/slide/tinyML_Talk
+    s_Tim_Callahan_220111-1.pdf
+28.​Hoi-Jeon/Verilog-for-Mic-in-Matrix-Creator: Explanation of FPGA code for 8
+    PDM microphones in Matrix Creator - GitHub, accessed January 24, 2026,
+    https://github.com/Hoi-Jeon/Verilog-for-Mic-in-Matrix-Creator
+29.​2021 - Google Open Source Blog, accessed January 24, 2026,
+    https://opensource.googleblog.com/2021/
+30.​Project | BoxLambda - Hackaday.io, accessed January 24, 2026,
+    https://hackaday.io/project/185019/logs?sort=oldest
+

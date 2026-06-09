@@ -1,0 +1,887 @@
+% =============================================================================
+%  Computer Architecture Project Report
+%  Pipelined RISC-V Core with Custom MAC Extension
+%  for Transformer Acceleration
+%
+%  --- HOW TO USE THIS FILE IN OVERLEAF -----------------------------------
+%  1.  Create a new BLANK PROJECT in Overleaf, name it for example
+%      "CA-Project-RISC-V-MAC".
+%  2.  Replace the default main.tex with this file (or upload this file
+%      and set it as the main document).
+%  3.  Create a folder named "figs/" inside the project.
+%  4.  Take screenshots from Vivado and upload them into "figs/"
+%      with EXACTLY these filenames:
+%
+%        figs/console_output.png       -- Tcl console showing TEST PASSED
+%        figs/waveform_overview.png    -- whole simulation waveform
+%        figs/waveform_stall.png       -- zoom on a load-use stall + bubble
+%        figs/waveform_forwarding.png  -- zoom on forward_a/forward_b/forward_c
+%        figs/waveform_mac.png         -- zoom on a MAC executing in EX
+%        figs/regfile_final.png        -- final register file (x13 = 70)
+%        figs/datamem_final.png        -- final data memory (mem[8] = 70)
+%        figs/pc_progression.png       -- PC value vs cycles (4 freezes visible)
+%        figs/vivado_hierarchy.png     -- Vivado project hierarchy / source tree
+%
+%  5.  Recompile.  The figures will land where this report has reserved
+%      space for them.  All the TikZ block diagrams are drawn directly
+%      from this file, so you never need to upload diagrams.
+%
+%  Compiler: pdfLaTeX (default on Overleaf).  No external bibliography.
+% =============================================================================
+
+\documentclass[11pt,a4paper]{article}
+
+% ---- core packages
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{hyperref}
+\usepackage{amsmath}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{float}
+
+% ---- TikZ for block diagrams + flow charts
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,shapes,shapes.geometric,calc,fit,backgrounds}
+
+% ---- code listings
+\definecolor{codebg}{RGB}{245,245,245}
+\definecolor{codekw}{RGB}{0,90,180}
+\definecolor{codecm}{RGB}{120,120,120}
+\definecolor{codest}{RGB}{160,40,40}
+\lstset{
+  backgroundcolor=\color{codebg},
+  basicstyle=\ttfamily\footnotesize,
+  keywordstyle=\color{codekw}\bfseries,
+  commentstyle=\color{codecm}\itshape,
+  stringstyle=\color{codest},
+  numbers=left, numberstyle=\tiny\color{codecm},
+  frame=single, framesep=4pt, breaklines=true,
+  showstringspaces=false,
+  language=Verilog
+}
+
+% ---- TikZ styles used across diagrams
+\tikzset{
+  stage/.style   ={rectangle,draw,thick,minimum width=1.6cm,minimum height=1.1cm,
+                   align=center,fill=blue!8},
+  preg/.style    ={rectangle,draw,thick,minimum width=0.45cm,minimum height=1.4cm,
+                   fill=gray!20},
+  block/.style   ={rectangle,draw,thick,minimum width=2.0cm,minimum height=0.9cm,
+                   align=center,fill=orange!10},
+  mux/.style     ={trapezium,trapezium left angle=70,trapezium right angle=110,
+                   draw,thick,minimum width=0.6cm,minimum height=1cm,fill=yellow!20},
+  decide/.style  ={diamond,draw,thick,aspect=2,align=center,fill=red!8,
+                   minimum width=4cm,minimum height=1.4cm},
+  proc/.style    ={rectangle,draw,thick,align=center,fill=green!8,
+                   minimum width=3.6cm,minimum height=1.0cm},
+  arrow/.style   ={-Stealth,thick}
+}
+
+% ---- title
+\title{\textbf{Pipelined RISC-V Core with Custom MAC Extension \\[0.3em]
+       for Transformer Acceleration} \\[0.6em]
+       \large Computer Architecture Course Project Report \\[0.3em]
+       \emph{A scoped sub-problem of our Final Year Project: \\
+       ``RISC-V Transformer AI Accelerator''}}
+\author{Group Name: \emph{(fill in)} \\
+        Members: \emph{(see contribution table)}}
+\date{Submission Date: \emph{(fill in)}}
+
+\begin{document}
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+\noindent We design, implement, and simulate a 5-stage pipelined RISC-V
+(RV32I subset) processor in Verilog and extend its instruction set with
+a single custom multiply-accumulate (\texttt{MAC}) instruction occupying
+RISC-V's \emph{custom-0} opcode slot. The MAC instruction performs
+$\mathit{rd} \leftarrow \mathit{rd} + \mathit{rs1}\!\times\!\mathit{rs2}$
+in one cycle and is the architectural seed of the transformer GEMM
+accelerator developed by our Final Year Project. To support a third
+source operand we extend (i)~the register file to three read ports,
+(ii)~the EX-stage forwarding network with a third bypass multiplexer,
+and (iii)~the load--use hazard detection logic with a third source
+check. We verify correctness by executing a 4-element dot-product
+kernel; the testbench reports the expected result of $70$ with a
+measured CPI of $1.50$, the difference from the ideal $1.00$ being
+entirely explained by load--use stalls before each MAC.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% =============================================================================
+\section{Introduction --- Background and Motivation}
+% =============================================================================
+
+\subsection{The transformer compute bottleneck}
+Transformer-based deep-learning models---BERT, GPT, LLaMA---dominate
+modern natural-language processing. Their compute is overwhelmingly
+matrix multiplication: self-attention's $Q\!\cdot\!K^{T}$ and
+$\mathrm{attn}\!\cdot\!V$, and the feed-forward layer's
+$x\!\cdot\!W^{T}$. These operations decompose into \emph{billions of
+multiply--accumulate (MAC) operations} per inference step. Running them
+on general-purpose GPUs is power-hungry (often 200--700~W per chip),
+making transformer deployment at the edge difficult.
+
+\subsection{Custom-instruction acceleration}
+Modern AI silicon (Google TPU, Apple Neural Engine, NVIDIA Tensor
+Cores, Tesla DOJO, Tenstorrent Wormhole) all share one design pattern:
+expose hardware MAC arrays to software through one or more
+\emph{custom instructions}. The compiler issues a single instruction
+that the hardware expands into a wave of parallel MACs. This decouples
+the control plane (CPU) from the data plane (MAC array) and reaches
+very high MAC-per-watt efficiency.
+
+\subsection{Our Final Year Project}
+Our FYP, ``RISC-V Transformer AI Accelerator,'' applies this pattern
+to the open RISC-V ISA. The full FYP comprises four sub-modules:
+(1)~\emph{Computer Architecture}---a RISC-V CPU that decodes both
+standard and custom instructions; (2)~\emph{Digital Signal
+Processing}---a quantization-aware MAC datapath; (3)~\emph{Machine
+Learning}---a transformer model partitioned for execution on the
+accelerator; and (4)~\emph{Systems Integration}---software stack and
+end-to-end demonstration.
+
+This \textbf{course project addresses sub-module (1)}. We deliberately
+keep the accelerator ultra-simple (a single scalar MAC unit) so we can
+focus on the pipeline integration---the part of the FYP that this
+course is about. The systolic array, INT8 quantization, and ML model
+partitioning are intentionally out of scope here.
+
+\subsection{Course concepts demonstrated}
+
+\begin{table}[H]
+\centering
+\caption{Mapping between course topics and project artefacts.}
+\label{tab:course-mapping}
+\begin{tabular}{@{}p{6cm}p{8.6cm}@{}}
+\toprule
+\textbf{Course concept} & \textbf{Where it appears in the project} \\
+\midrule
+CPU organisation (ALU, CU, registers)
+  & \texttt{alu.v}, \texttt{control\_unit.v}, \texttt{reg\_file.v},
+    \texttt{mac\_unit.v} \\
+Instruction Set Architecture
+  & RV32I subset $+$ 1 custom instruction (opcode \texttt{0x0B}) \\
+5-stage pipelining
+  & IF/ID, ID/EX, EX/MEM, MEM/WB pipeline registers in
+    \texttt{riscv\_top.v} \\
+Data hazards \& forwarding
+  & \texttt{forwarding\_unit.v} (incl.\ \texttt{forward\_c} for MAC's
+    third operand) \\
+Load--use hazards \& stalling
+  & \texttt{hazard\_unit.v} $+$ flush logic in \texttt{riscv\_top.v} \\
+Control hazards \& flushing
+  & Branch resolved in EX; IF/ID flush \\
+Memory subsystem
+  & \texttt{instr\_mem.v}, \texttt{data\_mem.v} initialised via
+    \verb|$readmemh| \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% =============================================================================
+\section{Problem Statement}
+% =============================================================================
+
+\begin{quote}
+\emph{Design and simulate, in Verilog/Vivado, a 5-stage pipelined
+RV32I-subset processor extended with a single custom
+multiply--accumulate (MAC) instruction, and demonstrate that the
+resulting core correctly executes a 4-element dot product---the
+elementary kernel of every transformer matrix multiplication.}
+\end{quote}
+
+\subsection*{Concrete deliverables}
+\begin{enumerate}[leftmargin=1.5em,itemsep=0.2em]
+\item RTL for a fully pipelined CPU with explicit pipeline registers.
+\item A custom MAC functional unit and an \texttt{is\_mac} selector
+      mux at the EX stage.
+\item Hazard detection and forwarding logic that handles MAC's
+      \emph{three} source operands.
+\item A test program in machine code (\texttt{program.hex}) that
+      exercises load--use stalls and back-to-back MAC accumulation.
+\item A self-checking testbench (\texttt{tb\_riscv.v}) that compares
+      the result against the expected value and prints PASS/FAIL.
+\item Performance metrics: CPI, stall count, total cycles.
+\end{enumerate}
+
+\subsection*{Success criteria}
+\begin{itemize}[leftmargin=1.5em,itemsep=0.2em]
+\item Simulation reports \verb|>>> TEST PASSED: dot-product = 70 <<<|.
+\item Register \texttt{x13} holds 70 at end of simulation.
+\item Data memory word at byte address 32 (\texttt{mem[8]}) holds 70.
+\item Pipeline waveform shows exactly 4 load--use stalls inserted
+      (one before each MAC).
+\end{itemize}
+
+% =============================================================================
+\section{Design and Architecture}
+% =============================================================================
+
+\subsection{Five-stage pipeline overview}
+
+Figure~\ref{fig:pipeline} shows the high-level pipeline. Each clock
+cycle a new instruction enters IF and (in steady state) one
+instruction retires at WB. Pipeline registers between stages capture
+all the values the next stage will need.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=0.0cm and 0.0cm]
+  \node[stage]                 (IF)   {IF};
+  \node[preg, right=0.20cm of IF]  (R1)   {};
+  \node[stage,right=0.20cm of R1]  (ID)   {ID};
+  \node[preg, right=0.20cm of ID]  (R2)   {};
+  \node[stage,right=0.20cm of R2]  (EX)   {EX};
+  \node[preg, right=0.20cm of EX]  (R3)   {};
+  \node[stage,right=0.20cm of R3]  (MEM)  {MEM};
+  \node[preg, right=0.20cm of MEM] (R4)   {};
+  \node[stage,right=0.20cm of R4]  (WB)   {WB};
+
+  \draw[arrow] (IF)  -- (R1);
+  \draw[arrow] (R1)  -- (ID);
+  \draw[arrow] (ID)  -- (R2);
+  \draw[arrow] (R2)  -- (EX);
+  \draw[arrow] (EX)  -- (R3);
+  \draw[arrow] (R3)  -- (MEM);
+  \draw[arrow] (MEM) -- (R4);
+  \draw[arrow] (R4)  -- (WB);
+
+  \node[below=0.05cm of R1, font=\scriptsize] {IF/ID};
+  \node[below=0.05cm of R2, font=\scriptsize] {ID/EX};
+  \node[below=0.05cm of R3, font=\scriptsize] {EX/MEM};
+  \node[below=0.05cm of R4, font=\scriptsize] {MEM/WB};
+
+  % WB-to-RegFile (in ID) writeback path
+  \draw[arrow,red!70!black,dashed]
+       (WB.south) -- ++(0,-1.0) -| (ID.south) node[pos=0.25,below,
+       font=\scriptsize,red!70!black] {register write-back};
+\end{tikzpicture}
+\caption{Five-stage pipeline with the four pipeline registers. The
+red dashed line is the WB$\to$ID register-file write-back path.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Detailed datapath}
+
+Figure~\ref{fig:datapath} expands each stage to show its sub-blocks:
+PC and instruction memory in IF; the control unit, register file,
+immediate generator and hazard unit in ID; the ALU and the new MAC
+unit (with three forwarding multiplexers) in EX; the data memory in
+MEM; and the write-back multiplexer in WB.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=0.5cm and 0.7cm, font=\footnotesize]
+  % IF
+  \node[block] (PC)    {PC};
+  \node[block,below=0.3cm of PC] (IM) {Instr.\\Mem};
+  \node[fit=(PC)(IM),draw,dashed,inner sep=4pt,label=above:\textbf{IF}] {};
+
+  % ID
+  \node[block,right=1.5cm of PC] (CU) {Control};
+  \node[block,below=0.3cm of CU] (RF) {RegFile\\(3R/1W)};
+  \node[block,below=0.3cm of RF] (IG) {Imm.\\Gen};
+  \node[block,below=0.3cm of IG] (HU) {Hazard\\Unit};
+  \node[fit=(CU)(HU),draw,dashed,inner sep=4pt,label=above:\textbf{ID}] {};
+
+  % EX
+  \node[block,right=1.6cm of CU] (FW) {Fwd Unit\\3 muxes};
+  \node[block,below=0.3cm of FW] (ALU){ALU};
+  \node[block,below=0.3cm of ALU](MAC){MAC};
+  \node[block,below=0.3cm of MAC](BR) {Branch\\Resolve};
+  \node[fit=(FW)(BR),draw,dashed,inner sep=4pt,label=above:\textbf{EX}] {};
+
+  % MEM
+  \node[block,right=1.4cm of FW] (DM)  {Data Mem};
+  \node[fit=(DM),draw,dashed,inner sep=12pt,label=above:\textbf{MEM}] {};
+
+  % WB
+  \node[block,right=1.2cm of DM] (WBMUX) {WB mux};
+  \node[fit=(WBMUX),draw,dashed,inner sep=10pt,label=above:\textbf{WB}] {};
+
+  % Connections (high-level)
+  \draw[arrow] (PC) -- (IM);
+  \draw[arrow] (IM.east) -| (CU.west);
+  \draw[arrow] (IM.east) -| (RF.west);
+  \draw[arrow] (IM.east) -| (IG.west);
+  \draw[arrow] (CU.east) -- (FW.west);
+  \draw[arrow] (RF.east) -- (FW.west);
+  \draw[arrow] (IG.east) -- (FW.west);
+  \draw[arrow] (HU.north) -- (PC.south east) node[pos=0.5,right,font=\tiny]
+        {pc\_write};
+  \draw[arrow] (FW.east) -- (ALU.west);
+  \draw[arrow] (FW.east) -- (MAC.west);
+  \draw[arrow] (ALU.east) -- (DM.west);
+  \draw[arrow] (MAC.east) -- (DM.west);
+  \draw[arrow] (DM.east)  -- (WBMUX.west);
+  \draw[arrow] (BR.north east) to[bend right=20] (PC.south)
+        node[pos=0.5,below,font=\tiny] {branch\_target};
+  \draw[arrow,red!70!black,dashed]
+       (WBMUX.south) -- ++(0,-1.4) -| (RF.south)
+       node[pos=0.25,below,font=\tiny,red!70!black]{write-back};
+\end{tikzpicture}
+\caption{Datapath block diagram. Dashed enclosures mark the five
+pipeline stages. The red dashed line is the WB$\to$RF write-back. The
+EX-stage forwarding unit feeds three operand muxes (one for each of
+\texttt{rs1}, \texttt{rs2}, and---new---\texttt{rs3} for MAC's
+accumulator).}
+\label{fig:datapath}
+\end{figure}
+
+\subsection{Custom MAC instruction encoding}
+
+The custom MAC instruction lives in RISC-V's \emph{custom-0} opcode
+slot (\texttt{0x0B}), R-type format. Choosing R-type keeps the
+register-field positions identical to ADD/SUB so the regfile read-port
+wiring is unchanged.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[font=\footnotesize, every node/.style={inner sep=2pt}]
+  % field bit ranges
+  \def\fw{1.45cm}    % funct7 width
+  \def\rw{0.95cm}    % rs / rd widths
+  \def\f3{0.75cm}    % funct3
+  \def\opw{1.40cm}   % opcode
+
+  % top label row
+  \node (l1) at (0,0.55) {31};
+  \node (l2) at ($(l1)+(\fw,0)$) {25};
+  \node (l3) at ($(l2)+(0.05,0)$) {24};
+  \node (l4) at ($(l3)+(\rw,0)$) {20};
+  \node (l5) at ($(l4)+(0.05,0)$) {19};
+  \node (l6) at ($(l5)+(\rw,0)$) {15};
+  \node (l7) at ($(l6)+(0.05,0)$) {14};
+  \node (l8) at ($(l7)+(\f3,0)$) {12};
+  \node (l9) at ($(l8)+(0.05,0)$) {11};
+  \node (l10)at ($(l9)+(\rw,0)$) {7};
+  \node (l11)at ($(l10)+(0.05,0)$){6};
+  \node (l12)at ($(l11)+(\opw,0)$){0};
+
+  % boxes
+  \node[draw,minimum width=\fw,minimum height=0.7cm,fill=blue!10]
+       (f7)  at (\fw/2,0)             {\texttt{0000000}};
+  \node[draw,minimum width=\rw,minimum height=0.7cm,fill=green!10,
+        right=0pt of f7] (rs2) {\texttt{rs2}};
+  \node[draw,minimum width=\rw,minimum height=0.7cm,fill=green!10,
+        right=0pt of rs2](rs1) {\texttt{rs1}};
+  \node[draw,minimum width=\f3,minimum height=0.7cm,fill=blue!10,
+        right=0pt of rs1](f3)  {\texttt{000}};
+  \node[draw,minimum width=\rw,minimum height=0.7cm,fill=green!10,
+        right=0pt of f3] (rd)  {\texttt{rd}};
+  \node[draw,minimum width=\opw,minimum height=0.7cm,fill=orange!15,
+        right=0pt of rd] (op)  {\texttt{0001011}};
+
+  % field name labels
+  \node[below=2pt of f7,font=\scriptsize]  {funct7};
+  \node[below=2pt of rs2,font=\scriptsize] {rs2};
+  \node[below=2pt of rs1,font=\scriptsize] {rs1};
+  \node[below=2pt of f3,font=\scriptsize]  {funct3};
+  \node[below=2pt of rd,font=\scriptsize]  {rd};
+  \node[below=2pt of op,font=\scriptsize]  {opcode (custom-0)};
+
+  % example
+  \node[below=1cm of f3,font=\small]
+       {\textbf{Example:} \texttt{mac x13, x14, x15}
+        $\;\Rightarrow\;$ \texttt{0x00F7068B}};
+\end{tikzpicture}
+\caption{R-type encoding of the custom MAC instruction. Semantics:
+$\mathit{rd} \leftarrow \mathit{rd} + \mathit{rs1}\times\mathit{rs2}$.
+The implicit third source (the previous value of \texttt{rd}) keeps
+the encoding 32 bits.}
+\label{fig:macenc}
+\end{figure}
+
+\subsection{Hazard detection flow chart}
+
+Load--use hazards are detected in the ID stage by comparing the
+in-flight load's destination against the IF/ID instruction's source
+registers (\texttt{rs1}, \texttt{rs2}, and---for MAC---\texttt{rd} as
+a third source). On a match, the PC and IF/ID register are frozen and
+the ID/EX control word is replaced by a NOP, inserting a one-cycle
+bubble.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=0.9cm, font=\footnotesize]
+  \node[proc]                                (start) {ID stage active};
+  \node[decide,below=of start]               (d1)
+       {\texttt{id\_ex.MemRead == 1}\,?};
+  \node[decide,below=1.2cm of d1]            (d2)
+       {\texttt{id\_ex.rd}\, $\in$\,
+        \{\texttt{rs1}, \texttt{rs2}, \texttt{is\_mac?rd}\}\,?};
+  \node[proc,below=of d2,fill=red!12]        (stall)
+       {Insert bubble:\\
+        \texttt{pc\_write=0},\\
+        \texttt{if\_id\_write=0},\\
+        \texttt{ctrl\_flush=1}};
+  \node[proc,right=2.5cm of d2,fill=green!12] (go)
+       {Advance pipeline:\\
+        \texttt{pc\_write=1},\\
+        \texttt{if\_id\_write=1},\\
+        \texttt{ctrl\_flush=0}};
+
+  \draw[arrow] (start) -- (d1);
+  \draw[arrow] (d1)    -- node[right]{yes} (d2);
+  \draw[arrow] (d1.east) -- ++(2.5,0) |- (go.north) node[pos=0.25,above]{no};
+  \draw[arrow] (d2)    -- node[right]{yes} (stall);
+  \draw[arrow] (d2.east) -- (go.west) node[pos=0.5,above]{no};
+\end{tikzpicture}
+\caption{Hazard detection flow chart. The ``\texttt{is\_mac?rd}''
+clause is what makes the design correctly stall when MAC's
+\emph{third} source operand collides with an in-flight load.}
+\label{fig:hazardflow}
+\end{figure}
+
+\subsection{Forwarding network}
+
+The EX stage has \emph{three} operand muxes
+(Figure~\ref{fig:forwarding}). The third one,
+\texttt{forward\_c}, is the project's headline addition; it routes
+the most recent producer of MAC's accumulator (the previous \texttt{rd})
+straight back into the MAC unit, eliminating stalls on back-to-back
+MAC sequences.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[font=\footnotesize, node distance=0.6cm and 1.2cm]
+
+  % --- mux A
+  \node[mux,rotate=-90,minimum width=2.8cm] (mxa) {};
+  \node[above=0.05cm of mxa,font=\scriptsize] {fwd\_a};
+  \node[left=0.6cm of mxa,yshift=0.55cm] (id_a) {ID/EX.rd1};
+  \node[left=0.6cm of mxa]               (wb_a) {WB.data};
+  \node[left=0.6cm of mxa,yshift=-0.55cm](mem_a){EX/MEM.alu};
+  \node[right=0.4cm of mxa,font=\bfseries] (out_a) {alu\_a};
+  \draw[arrow] (id_a)  -- (mxa.north west);
+  \draw[arrow] (wb_a)  -- (mxa.west);
+  \draw[arrow] (mem_a) -- (mxa.south west);
+  \draw[arrow] (mxa.east) -- (out_a);
+
+  % --- mux B (rs2)
+  \node[mux,rotate=-90,minimum width=2.8cm,below=2.0cm of mxa] (mxb) {};
+  \node[above=0.05cm of mxb,font=\scriptsize] {fwd\_b};
+  \node[left=0.6cm of mxb,yshift=0.55cm] (id_b) {ID/EX.rd2};
+  \node[left=0.6cm of mxb]               (wb_b) {WB.data};
+  \node[left=0.6cm of mxb,yshift=-0.55cm](mem_b){EX/MEM.alu};
+  \node[right=0.4cm of mxb,font=\bfseries] (out_b) {alu\_b\_pre};
+  \draw[arrow] (id_b)  -- (mxb.north west);
+  \draw[arrow] (wb_b)  -- (mxb.west);
+  \draw[arrow] (mem_b) -- (mxb.south west);
+  \draw[arrow] (mxb.east) -- (out_b);
+
+  % --- mux C (rs3 / acc) - HIGHLIGHTED
+  \node[mux,rotate=-90,minimum width=2.8cm,below=2.0cm of mxb,
+        fill=red!12,draw=red!70!black,thick] (mxc) {};
+  \node[above=0.05cm of mxc,font=\scriptsize] {fwd\_c \textbf{(NEW)}};
+  \node[left=0.6cm of mxc,yshift=0.55cm] (id_c) {ID/EX.rd3};
+  \node[left=0.6cm of mxc]               (wb_c) {WB.data};
+  \node[left=0.6cm of mxc,yshift=-0.55cm](mem_c){EX/MEM.alu};
+  \node[right=0.4cm of mxc,font=\bfseries] (out_c) {alu\_c};
+  \draw[arrow] (id_c)  -- (mxc.north west);
+  \draw[arrow] (wb_c)  -- (mxc.west);
+  \draw[arrow] (mem_c) -- (mxc.south west);
+  \draw[arrow] (mxc.east) -- (out_c);
+
+  % labels
+  \node[right=0.3cm of out_a,font=\scriptsize\itshape] {to ALU \& MAC};
+  \node[right=0.3cm of out_b,font=\scriptsize\itshape] {to ALU \& MAC};
+  \node[right=0.3cm of out_c,font=\scriptsize\itshape\bfseries,red!70!black]
+       {to MAC accumulator};
+\end{tikzpicture}
+\caption{Three EX-stage forwarding multiplexers.
+\texttt{forward\_c} (highlighted) is the project's non-textbook
+addition for MAC's third operand.}
+\label{fig:forwarding}
+\end{figure}
+
+\subsection{Module hierarchy}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=0.4cm and 0.4cm,font=\scriptsize]
+  \node[block,fill=blue!15,minimum width=3.0cm] (top) {\texttt{riscv\_top}};
+  \node[block,below left=1.0cm and 4.5cm of top] (pc) {\texttt{pc}};
+  \node[block,right=of pc] (im) {\texttt{instr\_mem}};
+  \node[block,right=of im] (cu) {\texttt{control\_unit}};
+  \node[block,right=of cu] (rf) {\texttt{reg\_file}};
+  \node[block,right=of rf] (ig) {\texttt{imm\_gen}};
+  \node[block,below=1.5cm of pc] (hu) {\texttt{hazard\_unit}};
+  \node[block,right=of hu] (ac) {\texttt{alu\_control}};
+  \node[block,right=of ac] (al) {\texttt{alu}};
+  \node[block,right=of al,fill=red!15] (mac) {\texttt{mac\_unit}};
+  \node[block,right=of mac] (fu) {\texttt{forwarding\_unit}};
+  \node[block,below=1.0cm of fu] (dm) {\texttt{data\_mem}};
+
+  \foreach \n in {pc,im,cu,rf,ig,hu,ac,al,mac,fu,dm}
+    \draw[arrow] (top.south) -- (\n.north);
+\end{tikzpicture}
+\caption{Module hierarchy. \texttt{riscv\_top} instantiates each leaf
+module exactly once. The custom \texttt{mac\_unit} is highlighted in
+red.}
+\label{fig:hier}
+\end{figure}
+
+% =============================================================================
+\section{Implementation Details}
+% =============================================================================
+
+\subsection{Toolchain}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{@{}lp{8cm}@{}}
+\toprule
+\textbf{Item} & \textbf{Value} \\
+\midrule
+HDL              & Verilog-2001 (no SystemVerilog features) \\
+Synthesis/Sim    & Xilinx Vivado 2023.x (XSim simulator) \\
+OS               & Windows 11 \\
+Editor           & VS Code \\
+Lines of RTL     & $\approx$ 720 \\
+\bottomrule
+\end{tabular}
+\caption{Tools used.}
+\end{table}
+
+\subsection{File organisation}
+
+\begin{table}[H]
+\centering
+\caption{Source file organisation.}
+\begin{tabular}{@{}lcl@{}}
+\toprule
+\textbf{File} & \textbf{LoC} & \textbf{Stage / role} \\
+\midrule
+\texttt{pc.v}              & 14  & IF --- program counter with stall \\
+\texttt{instr\_mem.v}      & 17  & IF --- 256$\times$32 ROM, NOP pre-fill \\
+\texttt{reg\_file.v}       & 38  & ID/WB --- 32 regs, 3R/1W, internal fwd \\
+\texttt{imm\_gen.v}        & 22  & ID --- I/S/B-type immediate \\
+\texttt{control\_unit.v}   & 66  & ID --- opcode $\to$ 9-bit control \\
+\texttt{hazard\_unit.v}    & 35  & ID --- load--use detection \\
+\texttt{alu\_control.v}    & 32  & EX --- funct$\to$ALU op decode \\
+\texttt{forwarding\_unit.v}& 46  & EX --- 3 forward selectors \\
+\texttt{alu.v}             & 26  & EX --- 10-op 32-bit ALU \\
+\texttt{mac\_unit.v}       & 17  & EX --- $\mathrm{acc}+a\!\times\!b$ \\
+\texttt{data\_mem.v}       & 22  & MEM --- 256$\times$32 RAM \\
+\texttt{riscv\_top.v}      & 317 & all --- datapath + 4 pipeline regs \\
+\texttt{tb\_riscv.v}       & 67  & sim --- self-checking testbench \\
+\midrule
+\textbf{Total RTL} & \textbf{$\approx$720} & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Test program}
+
+The test program is hand-assembled in \texttt{sim/program.hex}. It
+computes the dot product of two 4-element vectors, deliberately
+arranged so that a load--use hazard occurs immediately before every
+MAC.
+
+\begin{lstlisting}[language=,basicstyle=\ttfamily\small]
+; ----- initialisation -----
+addi x10, x0,  0      ; x10 = base address of A
+addi x11, x0, 16      ; x11 = base address of B
+addi x13, x0,  0      ; x13 = accumulator = 0
+
+; ----- iteration 0 -----
+lw   x14,  0(x10)     ; A[0]
+lw   x15,  0(x11)     ; B[0]
+mac  x13, x14, x15    ; <-- load-use stall before this MAC
+
+; ----- iterations 1..3 (unrolled) -----
+lw   x14,  4(x10) ; lw x15, 4(x11) ; mac x13, x14, x15
+lw   x14,  8(x10) ; lw x15, 8(x11) ; mac x13, x14, x15
+lw   x14, 12(x10) ; lw x15,12(x11) ; mac x13, x14, x15
+
+; ----- store result -----
+sw   x13, 32(x0)      ; mem[32] = 70
+\end{lstlisting}
+
+Input data in \texttt{sim/data.hex}: $A=[1,2,3,4]$, $B=[5,6,7,8]$.
+Expected: $1\!\cdot\!5+2\!\cdot\!6+3\!\cdot\!7+4\!\cdot\!8 = 70$.
+
+\subsection{Simulation procedure}
+
+\begin{enumerate}[leftmargin=1.5em]
+\item Open Vivado $\to$ Create RTL Project.
+\item Add the contents of \texttt{src/} as Design Sources.
+\item Add \texttt{sim/tb\_riscv.v} as a Simulation Source.
+\item Copy \texttt{sim/program.hex} and \texttt{sim/data.hex} into the
+      simulator working directory
+      (typically \texttt{<project>.sim/sim\_1/behav/xsim/}).
+\item Set top of simulation to \texttt{tb\_riscv}.
+\item Run Behavioral Simulation $\to$ Run All.
+\end{enumerate}
+
+% =============================================================================
+\section{Results and Analysis}
+% =============================================================================
+
+\subsection{Functional correctness --- console output}
+
+Figure~\ref{fig:console} shows the Tcl console output captured from
+Vivado XSim after running the simulation. The testbench reports
+\verb|>>> TEST PASSED: dot-product = 70 <<<|.
+
+\begin{figure}[H]
+\centering
+% --- SCREENSHOT PLACEHOLDER ---
+% Upload as: figs/console_output.png
+\fbox{\includegraphics[width=0.92\textwidth,height=6cm,keepaspectratio]{figs/console_output.png}}
+\caption{Vivado Tcl console output showing the testbench PASS message
+and the final values of \texttt{x13} and \texttt{mem[8]}.
+\textbf{Upload as:} \texttt{figs/console\_output.png}}
+\label{fig:console}
+\end{figure}
+
+\subsection{Performance metrics}
+
+\begin{table}[H]
+\centering
+\caption{Cycle count and CPI.}
+\begin{tabular}{@{}lc@{}}
+\toprule
+\textbf{Quantity} & \textbf{Value} \\
+\midrule
+Instructions executed                          & 16 \\
+Pipeline fill cycles                           & 4 \\
+Load--use stall cycles (1 per MAC $\times$ 4)  & 4 \\
+Branch flush cycles                            & 0 \\
+\textbf{Total cycles}                          & \textbf{24} \\
+\textbf{Measured CPI}                          & \textbf{1.50} \\
+Ideal CPI                                      & 1.00 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Waveform --- full simulation}
+
+Figure~\ref{fig:wfull} shows the entire simulation timeline.
+
+\begin{figure}[H]
+\centering
+\fbox{\includegraphics[width=\textwidth,height=8cm,keepaspectratio]{figs/waveform_overview.png}}
+\caption{End-to-end simulation waveform. \textbf{Upload as:}
+\texttt{figs/waveform\_overview.png}}
+\label{fig:wfull}
+\end{figure}
+
+\subsection{Waveform --- load-use stall and bubble}
+
+Figure~\ref{fig:wstall} zooms in on a load--use stall: the first LW
+is in EX, the second LW is in ID, the MAC is held in IF/ID for one
+cycle, and a bubble appears in ID/EX in the cycle that follows.
+
+\begin{figure}[H]
+\centering
+\fbox{\includegraphics[width=\textwidth,height=7cm,keepaspectratio]{figs/waveform_stall.png}}
+\caption{Zoom on a load--use stall. The flat \texttt{pc\_out} for one
+cycle and the NOP control word in the ID/EX register are the visible
+signatures. \textbf{Upload as:} \texttt{figs/waveform\_stall.png}}
+\label{fig:wstall}
+\end{figure}
+
+\subsection{Waveform --- forwarding signals}
+
+Figure~\ref{fig:wfwd} shows \texttt{forward\_a}, \texttt{forward\_b},
+and the new \texttt{forward\_c} signals as the four MAC instructions
+flow through the EX stage.
+
+\begin{figure}[H]
+\centering
+\fbox{\includegraphics[width=\textwidth,height=7cm,keepaspectratio]{figs/waveform_forwarding.png}}
+\caption{EX-stage forwarding selectors during MAC execution. The
+\texttt{forward\_b=01} pulse for each MAC routes the loaded
+\texttt{x15} from MEM/WB into the MAC's \texttt{rs2} input.
+\textbf{Upload as:} \texttt{figs/waveform\_forwarding.png}}
+\label{fig:wfwd}
+\end{figure}
+
+\subsection{Waveform --- a single MAC executing}
+
+Figure~\ref{fig:wmac} zooms into one MAC instruction in the EX stage
+showing the multiplier output, the accumulator input, and the
+\texttt{is\_mac} mux selecting the MAC result over the ALU result.
+
+\begin{figure}[H]
+\centering
+\fbox{\includegraphics[width=\textwidth,height=7cm,keepaspectratio]{figs/waveform_mac.png}}
+\caption{One MAC executing in EX. \textbf{Upload as:}
+\texttt{figs/waveform\_mac.png}}
+\label{fig:wmac}
+\end{figure}
+
+\subsection{Final architectural state}
+
+Figures~\ref{fig:rf} and~\ref{fig:dm} show the final values of the
+register file and the data memory respectively, taken at simulation
+end.
+
+\begin{figure}[H]
+\centering
+\fbox{\includegraphics[width=0.85\textwidth,height=6cm,keepaspectratio]{figs/regfile_final.png}}
+\caption{Register file at simulation end. \texttt{x13 = 70} (the
+accumulator) and \texttt{x10}/\texttt{x11} hold the base addresses of
+$A$ and $B$. \textbf{Upload as:} \texttt{figs/regfile\_final.png}}
+\label{fig:rf}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\fbox{\includegraphics[width=0.85\textwidth,height=6cm,keepaspectratio]{figs/datamem_final.png}}
+\caption{Data memory at simulation end. \texttt{mem[8]} (byte address
+32) holds 70. \textbf{Upload as:} \texttt{figs/datamem\_final.png}}
+\label{fig:dm}
+\end{figure}
+
+\subsection{PC progression}
+
+\begin{figure}[H]
+\centering
+\fbox{\includegraphics[width=\textwidth,height=6cm,keepaspectratio]{figs/pc_progression.png}}
+\caption{Program counter versus cycle. The four short plateaus are
+the four load--use stalls; everywhere else the PC advances by 4 each
+cycle. \textbf{Upload as:} \texttt{figs/pc\_progression.png}}
+\label{fig:pc}
+\end{figure}
+
+\subsection{Vivado project hierarchy}
+
+\begin{figure}[H]
+\centering
+\fbox{\includegraphics[width=0.7\textwidth,height=8cm,keepaspectratio]{figs/vivado_hierarchy.png}}
+\caption{Vivado source-tree view showing all 12 design files and the
+testbench. \textbf{Upload as:} \texttt{figs/vivado\_hierarchy.png}}
+\label{fig:hierarchy}
+\end{figure}
+
+\subsection{Discussion}
+
+The measured CPI of $1.50$ is dominated by the four load--use stalls
+(one per MAC). This is a worst-case dependency pattern for any
+in-order RISC pipeline: the result of an LW in EX is needed by the
+\emph{very next} instruction, so no amount of forwarding can avoid the
+stall. Three architectural extensions, in increasing order of
+implementation cost, would reclaim those cycles:
+
+\begin{enumerate}[leftmargin=1.5em]
+\item \textbf{Software pipelining / loop unrolling.} Compiler-only;
+      reorders the program so that the LW and the dependent MAC are
+      not adjacent. Reduces CPI to roughly $1.0$ on this kernel.
+\item \textbf{Vector load.} A single instruction loads $A[0\ldots3]$
+      and $B[0\ldots3]$ into a vector register file in one cycle,
+      replacing 8 LWs and removing 3 of the 4 stalls.
+\item \textbf{Systolic array MAC.} The MAC array internally buffers
+      operands, so the CPU only issues \emph{one} matrix MAC per
+      tile. This is the FYP's eventual target.
+\end{enumerate}
+
+% =============================================================================
+\section{Conclusion and Future Work}
+% =============================================================================
+
+\subsection{What we built}
+In approximately 720 lines of Verilog we implemented a fully
+pipelined RV32I-subset CPU with a custom multiply--accumulate
+instruction; verified its correctness with a self-checking testbench
+computing a 4-element dot product; and measured its performance at
+$\mathrm{CPI}=1.50$. The non-trivial work was the pipeline integration:
+extending the register file with a third read port, the forwarding
+network with a third bypass mux, and the hazard detection logic with
+a third source check. These are the modifications that any
+custom-instruction extension to a real RISC-V core requires.
+
+\subsection{Direct continuation as FYP work}
+
+\begin{table}[H]
+\centering
+\caption{FYP roadmap from this CPU baseline.}
+\begin{tabular}{@{}clp{6.4cm}@{}}
+\toprule
+\textbf{Step} & \textbf{Change} & \textbf{Expected gain} \\
+\midrule
+1 & Vector register file + \texttt{VMAC}                & 8$\times$ MACs/cycle \\
+2 & N$\times$N systolic array + \texttt{MMAC}           & N$^2$ MACs/cycle (TPU-style) \\
+3 & INT8 quantized datapath                             & 4$\times$ density per DSP slice \\
+4 & Vector load/store unit                              & Reclaim the 4 load--use stalls \\
+5 & 2-bit branch predictor                              & Hide branch penalty \\
+6 & I-cache and D-cache fronting BRAM                   & Realistic memory hierarchy \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{What we learned}
+\begin{itemize}[leftmargin=1.5em]
+\item Pipeline integration of a custom instruction is roughly
+      $5\!\times$ the complexity of the functional unit itself.
+\item A 3-source instruction is a surprisingly disruptive change to a
+      textbook 2-source pipeline; every operand-related component
+      grows by one path.
+\item Pre-filling memories before \verb|$readmemh| is the difference
+      between a clean simulation trace and one full of X-propagation.
+\end{itemize}
+
+% =============================================================================
+\section{Contributions of Each Team Member}
+% =============================================================================
+
+\begin{table}[H]
+\centering
+\caption{Contribution table.}
+\begin{tabular}{@{}lp{10cm}@{}}
+\toprule
+\textbf{Member} & \textbf{Primary contributions} \\
+\midrule
+\emph{(Name 1)} & Pipeline datapath (\texttt{riscv\_top.v}); 3-port
+                  register file design \\
+\emph{(Name 2)} & Hazard unit, forwarding unit, MAC unit,
+                  EX-stage integration \\
+\emph{(Name 3)} & Control unit, ALU, ALU control, immediate generator \\
+\emph{(Name 4)} & Test program assembly, testbench, simulation \&
+                  waveform capture, report writing \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent\emph{(Replace placeholders with actual names. Each member
+should be able to present and defend the parts attributed to them.)}
+
+% =============================================================================
+\section{References}
+% =============================================================================
+
+\begin{enumerate}[label={[\arabic*]},leftmargin=2.2em]
+\item D.~Patterson and J.~Hennessy, \emph{Computer Organization and
+      Design --- RISC-V Edition: The Hardware/Software Interface},
+      2nd ed., Morgan Kaufmann, 2021. (Chapters 4 and 5.)
+\item RISC-V Foundation, \emph{The RISC-V Instruction Set Manual,
+      Volume I: Unprivileged ISA}, Version 20191213, 2019.
+\item N.~P.~Jouppi \emph{et al.}, ``In-Datacenter Performance Analysis
+      of a Tensor Processing Unit,'' in \emph{Proc.~ISCA}, 2017,
+      pp.~1--12.
+\item A.~Vaswani \emph{et al.}, ``Attention Is All You Need,''
+      in \emph{Proc.~NeurIPS}, 2017.
+\item Xilinx, \emph{Vivado Design Suite User Guide: Logic Simulation},
+      UG900, 2023.
+\item K.~Asanovi\'{c} and D.~A.~Patterson, ``Instruction Sets Should
+      Be Free: The Case for RISC-V,'' UC Berkeley, Tech.~Rep.\
+      UCB/EECS-2014-146, 2014.
+\end{enumerate}
+
+\vspace{1em}\noindent\hrulefill\\
+\emph{This report is the Computer Architecture deliverable of our
+Final Year Project, ``RISC-V Transformer AI Accelerator''. The other
+FYP modules (systolic-array GEMM, INT8 quantization, model
+partitioning) are intentionally out of scope.}
+
+\end{document}
